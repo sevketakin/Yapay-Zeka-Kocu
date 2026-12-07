@@ -2879,6 +2879,56 @@ async def video_var_mi(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"Kontrol sırasında hata: {e}")
 
 
+def _klasor_boyutu(yol):
+    toplam = 0
+    for kok, _, dosyalar in os.walk(yol):
+        for d in dosyalar:
+            try:
+                toplam += os.path.getsize(os.path.join(kok, d))
+            except OSError:
+                pass
+    return toplam
+
+
+async def depo_durumu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Teşhis: volume'de (VERI_KLASORU) ne kadar yer, hangi klasör/dosya
+    kaplıyor ve arşivde kaç parça var? Hiçbir şeyi değiştirmez."""
+    try:
+        import shutil
+        mb = lambda b: f"{b / 1024 / 1024:,.0f} MB"
+        satirlar = [f"📦 Veri klasörü: {VERI_KLASORU}"]
+        try:
+            kul = shutil.disk_usage(VERI_KLASORU)
+            satirlar.append(f"Disk: {mb(kul.used)} kullanılan / {mb(kul.total)} toplam")
+        except Exception:
+            pass
+        satirlar.append(f"Klasör içeriği toplamı: {mb(_klasor_boyutu(VERI_KLASORU))}")
+        satirlar.append("")
+        satirlar.append("En büyük alt klasörler/dosyalar:")
+        girdiler = []
+        for ad in os.listdir(VERI_KLASORU):
+            yol = os.path.join(VERI_KLASORU, ad)
+            if os.path.isdir(yol):
+                girdiler.append((_klasor_boyutu(yol), ad + "/"))
+                for alt in os.listdir(yol):
+                    ayol = os.path.join(yol, alt)
+                    boyut = _klasor_boyutu(ayol) if os.path.isdir(ayol) else os.path.getsize(ayol)
+                    girdiler.append((boyut, f"{ad}/{alt}" + ("/" if os.path.isdir(ayol) else "")))
+            else:
+                girdiler.append((os.path.getsize(yol), ad))
+        for boyut, ad in sorted(girdiler, reverse=True)[:12]:
+            satirlar.append(f"• {ad}: {mb(boyut)}")
+        try:
+            _, koleksiyon = istemcileri_al()
+            satirlar.append("")
+            satirlar.append(f"Arşiv parça sayısı: {koleksiyon.count()}")
+        except Exception as e:
+            satirlar.append(f"(arşiv sayılamadı: {e})")
+        await update.message.reply_text("\n".join(satirlar))
+    except Exception as e:
+        await update.message.reply_text(f"❌ Depo durumu okunamadı: {e}")
+
+
 async def arsiv_sayisi(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Kullanım: /arsiv_sayisi <terim>
     Verilen terimin arşivde KAÇ PARÇADA ve KAÇ FARKLI VİDEODA geçtiğini
@@ -3452,7 +3502,6 @@ async def ses_geldi(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not yazi:
             await update.message.reply_text("Ses anlaşılamadı, tekrar dener misin?")
             return
-        await update.message.reply_text(f"🎤 Anladığım: \"{yazi}\"")
         await _soruyu_isle(update, context, yazi)
     except Exception as e:
         print(f"Sesli mesaj işlenirken hata: {e}")
@@ -3990,6 +4039,7 @@ def main():
     app.add_handler(CommandHandler("bildirim_kontrol", bildirim_kontrol))
     app.add_handler(CommandHandler("video_var_mi", video_var_mi))
     app.add_handler(CommandHandler("arsiv_sayisi", arsiv_sayisi))
+    app.add_handler(CommandHandler("depo_durumu", depo_durumu))
     app.add_handler(CommandHandler("grup_ayarla", grup_ayarla))
     app.add_handler(CommandHandler("ders_programi_guncelle", ders_programi_web_guncelle))
     app.add_handler(CommandHandler("besin_ekle", besin_ekle))
