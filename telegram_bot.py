@@ -2910,6 +2910,62 @@ async def arsiv_sayisi(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"Sayım sırasında hata: {e}")
 
 
+async def bildirim_kontrol(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Teşhis: Intervals.icu'dan ne geliyor, hangisi 'bildirildi' işaretli?
+    Hiçbir şeyi değiştirmez. '/bildirim_kontrol sifirla' yazılırsa son 3
+    günün aktivitelerinin 'bildirildi' işaretini kaldırır; bir sonraki
+    15 dk'lık turda bot bunları yeniden algılayıp bildirir."""
+    kullanici_id = update.effective_user.id
+    api_key = intervals_api_key_getir(kullanici_id)
+    if not api_key:
+        await update.message.reply_text("Intervals.icu bağlı değil. /intervals_baglan ile bağla.")
+        return
+    try:
+        aktiviteler = await asyncio.to_thread(intervals_aktiviteleri_getir, api_key, 3)
+    except Exception as e:
+        await update.message.reply_text(
+            f"❌ Intervals.icu'ya ulaşamadım: {e}\n\n"
+            "401/403 ise API anahtarı geçersiz olabilir; /intervals_baglan ile yeniden bağla."
+        )
+        return
+
+    sifirla = bool(context.args) and context.args[0].lower() == "sifirla"
+    satirlar = [f"Intervals.icu son 3 gün: {len(aktiviteler)} aktivite"]
+    yeni = 0
+    for a in sorted(aktiviteler, key=lambda x: x.get("start_date_local", ""), reverse=True):
+        aid = str(a.get("id", ""))
+        try:
+            bildirildi = intervals_aktivite_daha_once_bildirildi_mi(kullanici_id, aid)
+        except Exception as e:
+            bildirildi = None
+            satirlar.append(f"(DB hatası: {e})")
+        if sifirla and bildirildi and DATABASE_URL:
+            try:
+                b = psycopg2.connect(DATABASE_URL)
+                b.autocommit = True
+                c = b.cursor()
+                c.execute("DELETE FROM intervals_bildirilen_aktiviteler WHERE kullanici_id = %s AND aktivite_id = %s",
+                          (kullanici_id, aid))
+                c.close(); b.close()
+                bildirildi = False
+            except Exception as e:
+                satirlar.append(f"(sıfırlama hatası: {e})")
+        if bildirildi is False:
+            yeni += 1
+        durum = "✅ bildirilmiş" if bildirildi else ("🆕 henüz bildirilmemiş" if bildirildi is False else "?")
+        satirlar.append(
+            f"• {a.get('start_date_local', '')[:16]} | {a.get('name', 'Aktivite')} "
+            f"({a.get('type', '')}) | {durum}"
+        )
+    if not aktiviteler:
+        satirlar.append("→ Intervals'a hiç aktivite düşmemiş: sorun Huawei → Intervals senkronunda.")
+    elif yeni:
+        satirlar.append(f"→ {yeni} aktivite bildirilmemiş; en geç 15 dk içinde otomatik gelmeli.")
+    else:
+        satirlar.append("→ Hepsi zaten bildirilmiş görünüyor. Bildirilmemiş yeni aktivite Intervals'a düşmüyor.")
+    await update.message.reply_text("\n".join(satirlar))
+
+
 async def son_antrenman(update: Update, context: ContextTypes.DEFAULT_TYPE):
     kullanici_id = update.effective_user.id
     strava_baglanti = strava_baglantisini_getir(kullanici_id)
@@ -3108,7 +3164,12 @@ async def intervals_kontrol_isi(context: ContextTypes.DEFAULT_TYPE):
         tum_baglantilar = imlec.fetchall()
         imlec.close()
         baglanti.close()
-    except Exception:
+    except Exception as e:
+        print(f"Intervals.icu kontrol: DB okuma hatası: {e}")
+        return
+
+    if not tum_baglantilar:
+        print("Intervals.icu kontrol: intervals_baglantilar tablosunda bağlı kullanıcı yok")
         return
 
     client_gemini, koleksiyon = istemcileri_al()
@@ -3116,6 +3177,7 @@ async def intervals_kontrol_isi(context: ContextTypes.DEFAULT_TYPE):
     for kullanici_id, api_key in tum_baglantilar:
         try:
             aktiviteler = await asyncio.to_thread(intervals_aktiviteleri_getir, api_key, 3)
+            print(f"Intervals.icu kontrol: {len(aktiviteler)} aktivite çekildi (kullanıcı {kullanici_id})")
             yeni_aktiviteler = []
             for aktivite in reversed(aktiviteler):
                 aktivite_id = str(aktivite.get("id", ""))
@@ -3141,15 +3203,25 @@ async def intervals_kontrol_isi(context: ContextTypes.DEFAULT_TYPE):
                     f"(her biri için ayrı ayrı soru sorma, günün bütününe bak):\n\n{birlesik_metin}"
                 )
 
-            yumusak = yumusak_ton_mu(kullanici_id)
-            bulunan = await asyncio.to_thread(koleksiyon.query, query_texts=[soru], n_results=KAC_PARCA_GETIRILSIN)
-            baglam, _ = baglami_hazirla(bulunan) if bulunan['documents'][0] else ("", [])
-            gecmis = gecmisi_oku(kullanici_id)
-            tam_profil = tam_profili_olustur(kullanici_id)
-            cevap = await asyncio.to_thread(cevap_uret, client_gemini, soru, baglam, gecmis, yumusak=yumusak, profil=tam_profil)
-
-            mesaji_kaydet(kullanici_id, "user", soru)
-            mesaji_kaydet(kullanici_id, "model", cevap)
+            print(f"Intervals.icu kontrol: {len(yeni_aktiviteler)} YENİ aktivite bulundu (kullanıcı {kullanici_id})")
+            yorum_hatasi = False
+            try:
+                yumusak = yumusak_ton_mu(kullanici_id)
+                bulunan = await asyncio.to_thread(koleksiyon.query, query_texts=[soru], n_results=KAC_PARCA_GETIRILSIN)
+                baglam, _ = baglami_hazirla(bulunan) if bulunan['documents'][0] else ("", [])
+                gecmis = gecmisi_oku(kullanici_id)
+                tam_profil = tam_profili_olustur(kullanici_id)
+                cevap = await asyncio.to_thread(cevap_uret, client_gemini, soru, baglam, gecmis, yumusak=yumusak, profil=tam_profil)
+                mesaji_kaydet(kullanici_id, "user", soru)
+                mesaji_kaydet(kullanici_id, "model", cevap)
+            except Exception as e:
+                # Yorum üretilemese bile antrenmanı kaçırma: ham bilgiyi gönder
+                print(f"Intervals.icu kontrol: yorum üretilemedi, düz bildirim gidecek: {e}")
+                yorum_hatasi = True
+                cevap = (
+                    "Yorum şu an üretilemedi (yapay zeka tarafında geçici bir sorun), "
+                    "ama antrenmanı kaydettim:\n\n" + birlesik_metin
+                )
             for aktivite, metin in zip(yeni_aktiviteler, aktivite_metinleri):
                 antrenman_kaydet_tekrarsiz(
                     kullanici_id, f"[Intervals.icu-otomatik] {metin}",
@@ -3915,6 +3987,7 @@ def main():
     app.add_handler(CommandHandler("web_sohbetlerini_getir", web_sohbetlerini_getir))
     app.add_handler(CommandHandler("strava_baglan", strava_baglan))
     app.add_handler(CommandHandler("son_antrenman", son_antrenman))
+    app.add_handler(CommandHandler("bildirim_kontrol", bildirim_kontrol))
     app.add_handler(CommandHandler("video_var_mi", video_var_mi))
     app.add_handler(CommandHandler("arsiv_sayisi", arsiv_sayisi))
     app.add_handler(CommandHandler("grup_ayarla", grup_ayarla))
