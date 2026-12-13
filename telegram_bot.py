@@ -50,11 +50,12 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 KOLEKSIYON_ADI = "video_transkriptleri"
 GEMINI_MODEL_LISTESI = [
-    "gemini-flash-latest",
     "gemini-3.5-flash",
     "gemini-3.1-flash-lite",
     "gemini-3-flash-preview",
 ]
+# NOT: 'gemini-flash-latest' (Aralık 2026) 404 NOT_FOUND vermeye başladı,
+# her denemede boşuna gecikme yaratmasın diye listeden çıkarıldı.
 
 # SADECE ana koçluk cevabı (cevap_uret) için kullanılır — Pro'yu önce
 # dener (daha karmaşık kurallara daha sadık kalıyor), olmazsa/hata
@@ -65,9 +66,9 @@ GEMINI_MODEL_LISTESI = [
 # ikisi de kalıcı olarak 404 veriyor (2.5-pro artık yeni kullanıcılara
 # hiç açılmıyor) — listede YOK, gereksiz başarısız deneme/gecikme
 # yaratmasınlar diye. Doğrulanan, çalışan tek Pro modeli en başta.
-ANA_CEVAP_MODEL_LISTESI = [
-    "gemini-3.1-pro-preview",
-] + GEMINI_MODEL_LISTESI
+# 'gemini-3.1-pro-preview' Aralık 2026'da 404 NOT_FOUND vermeye başladı,
+# listeden çıkarıldı. Tekrar çalışırsa en başa geri eklenebilir.
+ANA_CEVAP_MODEL_LISTESI = list(GEMINI_MODEL_LISTESI)
 
 # Claude entegrasyonu — ana cevap için ÖNCE Claude denenir (Opus -> Sonnet),
 # ikisi de başarısız olursa (Anthropic tamamen çökse bile) yukarıdaki
@@ -179,6 +180,19 @@ class GeminiEmbeddingFonksiyonu(EmbeddingFunction):
 
 _client_gemini = None
 _koleksiyon = None
+
+
+def gemini_hafif_uret(client_gemini, talimat):
+    """Arka plan işleri (profil/günlük güncelleme) için: GEMINI_MODEL_LISTESI'ndeki
+    modelleri sırayla dener, ilk çalışanın cevabını döndürür."""
+    son_hata = None
+    for model_adi in GEMINI_MODEL_LISTESI:
+        try:
+            yanit = client_gemini.models.generate_content(model=model_adi, contents=talimat)
+            return (yanit.text or "").strip()
+        except Exception as e:
+            son_hata = e
+    raise son_hata if son_hata else RuntimeError("Gemini modeli bulunamadı")
 
 
 def istemcileri_al():
@@ -812,10 +826,7 @@ def profili_otomatik_guncelle(client_gemini, kullanici_id, soru, cevap):
         f"SON MESAJLAR:\nKullanıcı: {soru}\nAntrenör: {cevap}"
     )
     try:
-        yanit = client_gemini.models.generate_content(
-            model="gemini-flash-latest", contents=talimat,
-        )
-        sonuc = (yanit.text or "").strip()
+        sonuc = gemini_hafif_uret(client_gemini, talimat)
         if sonuc and "DEĞİŞİKLİK_YOK" not in sonuc.upper():
             profili_yaz(kullanici_id, sonuc)
     except Exception as e:
@@ -943,10 +954,7 @@ def antrenman_gunlugunu_otomatik_guncelle(client_gemini, kullanici_id, soru, cev
         f"EN SON MESAJ ÇİFTİ:\nKullanıcı: {soru}\nAntrenör: {cevap}"
     )
     try:
-        yanit = client_gemini.models.generate_content(
-            model="gemini-flash-latest", contents=talimat,
-        )
-        sonuc = (yanit.text or "").strip()
+        sonuc = gemini_hafif_uret(client_gemini, talimat)
         if sonuc and "YOK" != sonuc.upper() and len(sonuc) > 5:
             antrenman_kaydet(kullanici_id, sonuc)
     except Exception as e:
