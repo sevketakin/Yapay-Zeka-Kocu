@@ -523,10 +523,8 @@ def strava_aktiviteyi_metne_cevir(aktivite):
 def _pace_hesapla(mesafe_km, sure_dk):
     if not mesafe_km or mesafe_km <= 0:
         return None
-    pace_dk_km = sure_dk / mesafe_km
-    dk = int(pace_dk_km)
-    sn = int(round((pace_dk_km - dk) * 60))
-    return f"{dk}:{sn:02d} dk/km"
+    toplam_sn = int(round(sure_dk / mesafe_km * 60))
+    return f"{toplam_sn // 60}:{toplam_sn % 60:02d} dk/km"
 
 
 def strava_kosu_pace_ozeti(access_token, kac_tane=8):
@@ -576,6 +574,7 @@ def intervals_kosu_pace_ozeti(api_key, kac_tane=8):
     satirlar = ["Son koşularımın pace (tempo) verileri (Intervals.icu):"]
     tum_pace_degerleri = []
     for a in kosular:
+        intervals_hareket_suresini_duzelt(api_key, a)
         mesafe_km = (a.get("distance", 0) or 0) / 1000
         sure_dk = (a.get("moving_time", 0) or 0) / 60
         pace = _pace_hesapla(mesafe_km, sure_dk)
@@ -585,6 +584,10 @@ def intervals_kosu_pace_ozeti(api_key, kac_tane=8):
             satir = f"- {tarih}: {mesafe_km:.1f} km, pace {pace}"
             if ort_nabiz:
                 satir += f", ort. nabız {ort_nabiz:.0f}"
+            uyari = intervals_pace_uyarisi(a)
+            if uyari:
+                satirlar.append(f"{satir} | {uyari}")
+                continue  # çelişkili koşu ortalama/en iyi pace'e girmesin
             satirlar.append(satir)
             tum_pace_degerleri.append(sure_dk / mesafe_km if mesafe_km else None)
 
@@ -705,6 +708,113 @@ def intervals_aktiviteleri_getir(api_key, gun_sayisi=7):
     return yanit.json()
 
 
+KOSU_TURLERI = ("Run", "TrailRun", "VirtualRun")
+# Intervals.icu 0.05 m/s üstündeki HER ŞEYİ hareket sayıyor; ışıkta beklerken
+# oluşan GPS oynaması bile süreye giriyor. Strava'nın koşudaki yaklaşık eşiği
+# 30 dk/mil (~0.9 m/s): bundan yavaşı "duruyor" kabul edilir.
+KOSU_HAREKET_ESIGI = 1609.344 / 1800  # m/s
+_hareket_suresi_onbellek = {}  # aktivite_id -> saniye
+
+
+def _hareket_suresi_hesapla(zaman, mesafe, hiz=None, esik=KOSU_HAREKET_ESIGI):
+    """Saniye saniye kayıttan gerçek hareket süresini (sn) hesaplar.
+    Veri yetersiz/güvenilmezse None döner."""
+    n = len(zaman or [])
+    if n < 30 or len(mesafe or []) != n:
+        return None
+    temiz, son = [], 0.0
+    for m in mesafe:
+        son = max(son, m) if m is not None else son
+        temiz.append(son)
+    toplam_mesafe = temiz[-1] - temiz[0]
+    if toplam_mesafe <= 0:
+        return None
+    hiz_var = bool(hiz) and len(hiz) == n and any(hiz)
+
+    hareket_sn, hareket_mesafe, bas, son_i = 0.0, 0.0, 0, 0
+    for i in range(1, n):
+        dt = zaman[i] - zaman[i - 1]
+        if dt <= 0:
+            continue
+        dm = temiz[i] - temiz[i - 1]
+        if dt > 10:                      # kayıt boşluğu (duraklatma)
+            v = dm / dt
+        elif hiz_var and hiz[i] is not None:
+            v = hiz[i]
+        else:                            # hız yoksa ~10 sn'lik pencere
+            while bas < i - 1 and zaman[i] - zaman[bas] > 10:
+                bas += 1
+            v = (temiz[i] - temiz[bas]) / (zaman[i] - zaman[bas])
+        if v >= esik:
+            hareket_sn += dt
+            hareket_mesafe += dm
+    # Mesafenin çoğu "duruyor" sayıldıysa hız verisi bozuktur, güvenme
+    if hareket_sn <= 0 or hareket_mesafe < 0.9 * toplam_mesafe:
+        return None
+    return int(round(hareket_sn))
+
+
+def intervals_hareket_suresini_duzelt(api_key, aktivite):
+    """Koşularda moving_time'ı Strava'ya yakın bir hesapla değiştirir.
+    Veri çekilemezse Intervals'ın kendi süresi olduğu gibi kalır."""
+    if aktivite.get("type") not in KOSU_TURLERI or not aktivite.get("distance"):
+        return aktivite
+    aid = str(aktivite.get("id", ""))
+    if not aid:
+        return aktivite
+    # HUAWEI: saatten "duraklat"a basılan süre Intervals'ın moving_time'ına
+    # dahil oluyor, ama average_speed sadece koşulan süreden geliyor. Gerçek
+    # süre = mesafe / ortalama hız. (14 Aralık 2026: 4003 m / 1.987 m/s = 33:35;
+    # hız kaydı da tam 33:36 sürüyor, Intervals ise 40:31 diyor.)
+    kaynak = f"{aktivite.get('source') or ''} {aktivite.get('device_name') or ''}".upper()
+    ham, hiz = aktivite.get("moving_time") or 0, aktivite.get("average_speed") or 0
+    if "HUAWEI" in kaynak and hiz > 0 and ham > 0:
+        gercek = aktivite["distance"] / hiz
+        if 0.3 * ham < gercek < ham:
+            aktivite["intervals_ham_sure"] = ham
+            aktivite["moving_time"] = int(round(gercek))
+            return aktivite
+    if aid not in _hareket_suresi_onbellek:
+        try:
+            yanit = requests.get(
+                f"https://intervals.icu/api/v1/activity/{aid}/streams.json",
+                auth=("API_KEY", api_key),
+                params={"types": "time,distance,velocity_smooth"},
+                timeout=15,
+            )
+            yanit.raise_for_status()
+            veri = {x.get("type"): x.get("data") for x in yanit.json()}
+            _hareket_suresi_onbellek[aid] = _hareket_suresi_hesapla(
+                veri.get("time"), veri.get("distance"), veri.get("velocity_smooth")
+            )
+        except Exception as e:
+            print(f"Intervals.icu hareket süresi hesaplanamadı ({aid}): {e}")
+            return aktivite
+    yeni_sure = _hareket_suresi_onbellek[aid]
+    eski_sure = aktivite.get("moving_time") or 0
+    # Sadece KISALT: Intervals zaten daha kısa bulduysa ona dokunma
+    if yeni_sure and (not eski_sure or yeni_sure < eski_sure):
+        aktivite["intervals_ham_sure"] = eski_sure
+        aktivite["moving_time"] = yeni_sure
+    return aktivite
+
+
+def intervals_pace_uyarisi(aktivite):
+    """Süre düzeltmesinden SONRA bile mesafe/süre ile saatin hızı %5'ten
+    fazla ayrışıyorsa uyarı metni döner, yoksa boş."""
+    mesafe, sure = aktivite.get("distance") or 0, aktivite.get("moving_time") or 0
+    hiz = aktivite.get("average_speed") or 0
+    if aktivite.get("type") not in KOSU_TURLERI or mesafe <= 0 or sure <= 0 or hiz <= 0:
+        return ""
+    if abs(hiz * sure / mesafe - 1) <= 0.05:
+        return ""
+    return (
+        f"DİKKAT, pace verisi çelişkili: mesafe/süre {_pace_hesapla(mesafe / 1000, sure / 60)}, "
+        f"saatin ölçtüğü hız {_pace_hesapla(1, 1000 / hiz / 60)} diyor. Kesin pace gibi konuşma, "
+        f"yavaşlama/hızlanma yorumu yapma; nabız ve süreye dayan."
+    )
+
+
 def intervals_aktiviteyi_metne_cevir(aktivite):
     isim = aktivite.get("name", "Aktivite")
     tur = aktivite.get("type", "")
@@ -716,6 +826,15 @@ def intervals_aktiviteyi_metne_cevir(aktivite):
     satirlar = [f"Aktivite: {isim} ({tur})", f"Tarih: {tarih}", f"Süre: {sure_dk:.0f} dakika"]
     if mesafe_km > 0:
         satirlar.append(f"Mesafe: {mesafe_km:.2f} km")
+        if tur in KOSU_TURLERI and sure_dk > 0:
+            satirlar[2] = f"Hareket süresi (duraklamalar hariç): {sure_dk:.0f} dakika"
+            satirlar.append(f"Ortalama pace (hareket süresine göre): {_pace_hesapla(mesafe_km, sure_dk)}")
+            durma_dk = (aktivite.get("elapsed_time", 0) or 0) / 60 - sure_dk
+            if durma_dk >= 1:
+                satirlar.append(f"Durarak geçen süre: {durma_dk:.0f} dakika (pace'e dahil DEĞİL)")
+    uyari = intervals_pace_uyarisi(aktivite)
+    if uyari:
+        satirlar.append(uyari)
     if ort_nabiz:
         satirlar.append(f"Ortalama nabız: {ort_nabiz:.0f}")
     return "\n".join(satirlar)
@@ -3015,6 +3134,19 @@ async def bildirim_kontrol(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"• {a.get('start_date_local', '')[:16]} | {a.get('name', 'Aktivite')} "
             f"({a.get('type', '')}) | {durum}"
         )
+        if a.get("type") in KOSU_TURLERI and a.get("distance"):
+            await asyncio.to_thread(intervals_hareket_suresini_duzelt, api_key, a)
+            km, sn = a["distance"] / 1000, a.get("moving_time") or 0
+            ham = a.get("intervals_ham_sure")
+            if ham:
+                satirlar.append(
+                    f"   Intervals: {ham / 60:.0f} dk, {_pace_hesapla(km, ham / 60)} → "
+                    f"düzeltilmiş: {sn / 60:.0f} dk, {_pace_hesapla(km, sn / 60)}"
+                )
+            else:
+                satirlar.append(f"   {sn / 60:.0f} dk, {_pace_hesapla(km, sn / 60)} (düzeltme yapılmadı)")
+            if intervals_pace_uyarisi(a):
+                satirlar.append(f"   ⚠️ Saatin hız verisine göre pace: {_pace_hesapla(1, 1000 / a['average_speed'] / 60)}")
     if not aktiviteler:
         satirlar.append("→ Intervals'a hiç aktivite düşmemiş: sorun Huawei → Intervals senkronunda.")
     elif yeni:
@@ -3051,6 +3183,7 @@ async def son_antrenman(update: Update, context: ContextTypes.DEFAULT_TYPE):
             aktiviteler = await asyncio.to_thread(intervals_aktiviteleri_getir, intervals_key, 7)
             if aktiviteler:
                 en_son = sorted(aktiviteler, key=lambda a: a.get("start_date_local", ""), reverse=True)[0]
+                await asyncio.to_thread(intervals_hareket_suresini_duzelt, intervals_key, en_son)
                 adaylar.append((en_son.get("start_date_local", ""), intervals_aktiviteyi_metne_cevir(en_son)))
         except Exception as e:
             print(f"Intervals.icu son_antrenman hatası: {e}")
@@ -3247,6 +3380,9 @@ async def intervals_kontrol_isi(context: ContextTypes.DEFAULT_TYPE):
 
             if not yeni_aktiviteler:
                 continue
+
+            for a in yeni_aktiviteler:
+                await asyncio.to_thread(intervals_hareket_suresini_duzelt, api_key, a)
 
             # Hepsini TEK bir metinde birleştir
             aktivite_metinleri = [intervals_aktiviteyi_metne_cevir(a) for a in yeni_aktiviteler]
