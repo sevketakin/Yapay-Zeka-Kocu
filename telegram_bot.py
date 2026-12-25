@@ -886,6 +886,325 @@ def profili_oku(kullanici_id):
         return ""
 
 
+# ============== TOPARLANMA PUANI ==============
+_toparlanma_onbellek = {}  # kullanici_id -> (hesap zamanı, sonuç)
+
+
+def _sinirla(x, alt=0, ust=100):
+    return max(alt, min(ust, x))
+
+
+def _medyan(liste):
+    l = sorted(liste)
+    n = len(l)
+    return (l[n // 2] if n % 2 else (l[n // 2 - 1] + l[n // 2]) / 2) if n else None
+
+
+def _antrenman_yuku(aktivite):
+    """Süre x yoğunluk. Ağırlıkta nabız düşük kaldığı için Intervals'ın yükü
+    neredeyse sıfır çıkıyor; bu yüzden ağırlığa taban yoğunluk veriliyor."""
+    dk = (aktivite.get("moving_time") or 0) / 60
+    nabiz = aktivite.get("average_heartrate") or 0
+    yogunluk = _sinirla((nabiz - 60) / 140, 0, 1) if nabiz else 0.4
+    if aktivite.get("type") in ("WeightTraining", "Workout"):
+        yogunluk = max(yogunluk, 0.45)
+    return dk * yogunluk
+
+
+def toparlanma_hesapla(gunler, aktiviteler, bugun, elle_hrv=None):
+    """Bugünü kullanıcının KENDİ son 28 gününe göre 0-100 puanlar.
+    gunler: Intervals wellness kayıtları, bugun: date. Uyku gelmediyse None."""
+    kayit = {g.get("id"): g for g in gunler if g.get("id")}
+    elle_hrv = elle_hrv or {}
+
+    def gun(n):
+        return (bugun - timedelta(days=n)).isoformat()
+
+    b = kayit.get(gun(0)) or {}
+    uyku = (b.get("sleepSecs") or 0) / 3600
+    skor, nabiz = b.get("sleepScore"), b.get("restingHR")
+    if uyku < 1 or (not skor and uyku < 3):
+        return None  # gece verisi henüz (tam) gelmemiş
+
+    parcalar = []  # (ad, puan, ağırlık, açıklama)
+    parcalar.append(("Uyku süresi", _sinirla((uyku - 4) / 3.5 * 80 + 20), 25, f"{uyku:.1f} saat"))
+    if skor:
+        parcalar.append(("Uyku kalitesi", _sinirla((skor - 50) * 2.5), 15, f"skor {skor:.0f}"))
+
+    uc_gun = [(kayit.get(gun(i)) or {}).get("sleepSecs") for i in range(3)]
+    uc_gun = [u / 3600 for u in uc_gun if u]
+    if len(uc_gun) >= 2:
+        ort = sum(uc_gun) / len(uc_gun)
+        parcalar.append(("Son 3 gece", _sinirla((ort - 4.5) / 3 * 80 + 20), 15, f"ort. {ort:.1f} saat"))
+
+    eski_nabiz = [(kayit.get(gun(i)) or {}).get("restingHR") for i in range(1, 29)]
+    eski_nabiz = [n for n in eski_nabiz if n]
+    if nabiz and len(eski_nabiz) >= 7:
+        normal = _medyan(eski_nabiz)
+        fark = nabiz - normal
+        parcalar.append(("Dinlenik nabız", _sinirla(80 - 9 * fark), 20,
+                         f"{nabiz:.0f} (normalin {normal:.0f})"))
+
+    def hrv_al(n):
+        return elle_hrv.get(gun(n)) or (kayit.get(gun(n)) or {}).get("hrv")
+    eski_hrv = [h for h in (hrv_al(i) for i in range(1, 29)) if h]
+    if hrv_al(0) and len(eski_hrv) >= 7:
+        normal = _medyan(eski_hrv)
+        parcalar.append(("HRV", _sinirla(75 + 200 * (hrv_al(0) / normal - 1)), 25,
+                         f"{hrv_al(0):.0f} (normalin {normal:.0f})"))
+
+    yuk = {}
+    for a in aktiviteler:
+        t = (a.get("start_date_local") or "")[:10]
+        yuk[t] = yuk.get(t, 0) + _antrenman_yuku(a)
+
+    def gun_yuku(n):
+        return yuk.get(gun(n), 0) + ((kayit.get(gun(n)) or {}).get("steps") or 0) / 1000 * 0.7
+    son = gun_yuku(1) + 0.5 * gun_yuku(2)
+    verili = [i for i in range(1, 29) if gun(i) in kayit]
+    normal_yuk = 1.5 * sum(gun_yuku(i) for i in verili) / len(verili) if len(verili) >= 7 else 0
+    if normal_yuk > 0:
+        oran = son / normal_yuk
+        etiket = ("hafif" if oran < 0.7 else "normal" if oran < 1.4 else "yüksek" if oran < 2.2 else "çok yüksek")
+        parcalar.append(("Son 2 günün yükü", _sinirla(100 - 28 * oran), 25, etiket))
+
+    puan = round(sum(x[1] * x[2] for x in parcalar) / sum(x[2] for x in parcalar))
+    if puan >= 70:
+        renk, karar = "🟢", "Yüklenebilirsin: ağır ya da kaliteli idman için uygun gün."
+    elif puan >= 50:
+        renk, karar = "🟡", "Normal idman yap ama rekor deneme: bir-iki set ya da biraz tempo kıs."
+    else:
+        renk, karar = "🔴", "Hafif geç: kısa Zone 2, mobilite ya da dinlenme."
+    if uyku < 5 and renk != "🔴":
+        renk, karar = "🟡", "Uykun çok kısa: idmanı kısa ve orta şiddette tut, ağır yüklenme."
+
+    return {"uyku": uyku, "puan": puan, "renk": renk, "karar": karar, "parcalar": parcalar,
+            "zayif": min(parcalar, key=lambda x: x[1])}
+
+
+def toparlanma_metni(sonuc):
+    satirlar = [f"{sonuc['renk']} Toparlanma: {sonuc['puan']}/100", sonuc["karar"], ""]
+    for ad, puan, _, aciklama in sonuc["parcalar"]:
+        isaret = "🟢" if puan >= 70 else "🟡" if puan >= 45 else "🔴"
+        satirlar.append(f"{isaret} {ad}: {aciklama}")
+    if sonuc["zayif"][1] < 60:
+        satirlar.append(f"\nBugün seni en çok aşağı çeken: {sonuc['zayif'][0].lower()}.")
+    return "\n".join(satirlar)
+
+
+def elle_hrv_getir(kullanici_id):
+    """/hrv ile elle girilen değerler. Hata olursa boş döner."""
+    if not DATABASE_URL:
+        return {}
+    try:
+        baglanti = psycopg2.connect(DATABASE_URL)
+        baglanti.autocommit = True
+        imlec = baglanti.cursor()
+        imlec.execute("CREATE TABLE IF NOT EXISTS hrv_kayitlari (kullanici_id BIGINT, tarih DATE, "
+                      "hrv REAL NOT NULL, PRIMARY KEY (kullanici_id, tarih))")
+        imlec.execute("SELECT tarih, hrv FROM hrv_kayitlari WHERE kullanici_id = %s AND tarih >= %s",
+                      (kullanici_id, _turkiye_simdi().date() - timedelta(days=30)))
+        sonuc = {t.isoformat(): h for t, h in imlec.fetchall()}
+        imlec.close()
+        baglanti.close()
+        return sonuc
+    except Exception as e:
+        print(f"HRV kayıtları okunamadı: {e}")
+        return {}
+
+
+def elle_uyku_getir(kullanici_id):
+    """/uyku ile elle düzeltilen süreler {tarih: saat}. Hata olursa boş döner."""
+    if not DATABASE_URL:
+        return {}
+    try:
+        baglanti = psycopg2.connect(DATABASE_URL)
+        baglanti.autocommit = True
+        imlec = baglanti.cursor()
+        imlec.execute("CREATE TABLE IF NOT EXISTS uyku_duzeltmeleri (kullanici_id BIGINT, tarih DATE, "
+                      "saat REAL NOT NULL, PRIMARY KEY (kullanici_id, tarih))")
+        imlec.execute("SELECT tarih, saat FROM uyku_duzeltmeleri WHERE kullanici_id = %s AND tarih >= %s",
+                      (kullanici_id, _turkiye_simdi().date() - timedelta(days=30)))
+        sonuc = {t.isoformat(): h for t, h in imlec.fetchall()}
+        imlec.close()
+        baglanti.close()
+        return sonuc
+    except Exception as e:
+        print(f"Uyku düzeltmeleri okunamadı: {e}")
+        return {}
+
+
+def uyku_duzeltmesi_uygula(gunler, duzeltmeler):
+    """Elle girilen süre saatin verisinin yerine geçer. Saatin o geceki kalite
+    skoru yanlış uykuya ait olduğu için kullanılmaz."""
+    kayit = {g.get("id"): g for g in gunler if g.get("id")}
+    for tarih, saat in duzeltmeler.items():
+        g = kayit.setdefault(tarih, {"id": tarih})
+        g["sleepSecs"], g["sleepScore"] = saat * 3600, None
+    return list(kayit.values())
+
+
+def toparlanma_getir(kullanici_id, api_key, taze=False):
+    """Puanı hesaplar, 1 saat önbellekte tutar. Ağ isteği yapar: thread'de çağır."""
+    simdi = _turkiye_simdi()
+    eski = _toparlanma_onbellek.get(kullanici_id)
+    if not taze and eski and eski[0].date() == simdi.date() and (simdi - eski[0]).total_seconds() < 3600:
+        return eski[1]
+    bugun = simdi.date()
+    yanit = requests.get(
+        "https://intervals.icu/api/v1/athlete/0/wellness",
+        auth=("API_KEY", api_key),
+        params={"oldest": (bugun - timedelta(days=29)).isoformat(), "newest": bugun.isoformat()},
+        timeout=15,
+    )
+    yanit.raise_for_status()
+    aktiviteler = intervals_aktiviteleri_getir(api_key, 29)
+    gunler = uyku_duzeltmesi_uygula(yanit.json(), elle_uyku_getir(kullanici_id))
+    sonuc = toparlanma_hesapla(gunler, aktiviteler, bugun, elle_hrv_getir(kullanici_id))
+    _toparlanma_onbellek[kullanici_id] = (simdi, sonuc)
+    return sonuc
+
+
+def toparlanma_profil_metni(kullanici_id):
+    """Sohbette kullanılsın diye bugünün puanını (önbellekten) döndürür."""
+    kayit = _toparlanma_onbellek.get(kullanici_id)
+    if not kayit or not kayit[1] or kayit[0].date() != _turkiye_simdi().date():
+        return ""
+    return (
+        "BUGÜNKÜ TOPARLANMA PUANIM (saat verimden, kendi normalime göre hesaplandı; bugünün "
+        "idman şiddetini önerirken bunu dikkate al, ama hastalık/ağrı/yorgunluk söylersem o önceliklidir):\n"
+        + toparlanma_metni(kayit[1])
+    )
+
+
+async def toparlanma(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/toparlanma: puanı ve nedenini gösterir. Yapay zeka çağırmaz, token harcamaz."""
+    kullanici_id = update.effective_user.id
+    api_key = intervals_api_key_getir(kullanici_id)
+    if not api_key:
+        await update.message.reply_text("Intervals.icu bağlı değil. /intervals_baglan ile bağla.")
+        return
+    try:
+        sonuc = await asyncio.to_thread(toparlanma_getir, kullanici_id, api_key, True)
+    except Exception as e:
+        await update.message.reply_text(f"Toparlanma puanı hesaplanamadı: {e}")
+        return
+    if not sonuc:
+        await update.message.reply_text(
+            "Bu gecenin uyku verisi henüz gelmemiş. Huawei Health'i açıp saati senkronla, "
+            "birkaç dakika sonra tekrar dene."
+        )
+        return
+    await update.message.reply_text(toparlanma_metni(sonuc))
+
+
+async def uyku_duzelt(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/uyku 7.5: saat uykuyu yanlış ölçtüyse bu geceki süreyi elle düzeltir."""
+    kullanici_id = update.effective_user.id
+    try:
+        ham = context.args[0].replace(",", ".")
+        saat = int(ham.split(":")[0]) + int(ham.split(":")[1]) / 60 if ":" in ham else float(ham)
+        if not 1 <= saat <= 16:
+            raise ValueError
+    except (IndexError, ValueError):
+        await update.message.reply_text("Kullanım: /uyku 7.5 ya da /uyku 7:30 (bu gece gerçekte uyuduğun süre)")
+        return
+    if not DATABASE_URL:
+        await update.message.reply_text("Veritabanı bağlantısı yok, kaydedemedim.")
+        return
+    try:
+        elle_uyku_getir(kullanici_id)  # tablo yoksa oluşturur
+        baglanti = psycopg2.connect(DATABASE_URL)
+        baglanti.autocommit = True
+        imlec = baglanti.cursor()
+        imlec.execute("INSERT INTO uyku_duzeltmeleri (kullanici_id, tarih, saat) VALUES (%s, %s, %s) "
+                      "ON CONFLICT (kullanici_id, tarih) DO UPDATE SET saat = EXCLUDED.saat",
+                      (kullanici_id, _turkiye_simdi().date(), saat))
+        imlec.close()
+        baglanti.close()
+        _toparlanma_onbellek.pop(kullanici_id, None)
+        takip = _sabah_takip.get(kullanici_id)
+        if takip and takip.get("gonderilen_uyku") is not None:
+            takip["gonderilen_uyku"] = saat
+        metin = f"✅ Bu geceki uykunu {saat:.1f} saat olarak düzelttim."
+        api_key = intervals_api_key_getir(kullanici_id)
+        if api_key:
+            sonuc = await asyncio.to_thread(toparlanma_getir, kullanici_id, api_key, True)
+            if sonuc:
+                metin += "\n\n" + toparlanma_metni(sonuc)
+        await update.message.reply_text(metin)
+    except Exception as e:
+        await update.message.reply_text(f"Uyku düzeltilemedi: {e}")
+
+
+# Gece uyanınca saat yarım uyku gönderebiliyor. Bu yüzden ilk gelen veriye
+# değil, gerçekten kalkıldığına dair işarete bakılıyor.
+_sabah_takip = {}  # kullanici_id -> {tarih, uyku, adim, gonderilen_uyku}
+
+
+def uyandi_mi(kullanici_id, veri, bugun):
+    """İki kontrol arasında uyku süresi DEĞİŞMEDİYSE ve en az 100 adım
+    atıldıysa True. Gece tuvalete kalkmak (az adım) ya da uykunun hâlâ
+    uzuyor olması False verir."""
+    uyku, adim = (veri or {}).get("sleepSecs") or 0, (veri or {}).get("steps") or 0
+    if not uyku:
+        return False
+    takip = _sabah_takip.get(kullanici_id)
+    if not takip or takip.get("tarih") != bugun or takip.get("uyku") != uyku:
+        _sabah_takip[kullanici_id] = {"tarih": bugun, "uyku": uyku, "adim": adim}
+        return False
+    return adim - takip["adim"] >= 100
+
+
+async def uyku_guncellendi_mi(context, kullanici_id, sonuc):
+    """Sabah mesajından sonra uyku 45+ dk değişirse yeni puanı kısaca bildirir."""
+    simdi = _turkiye_simdi()
+    takip = _sabah_takip.get(kullanici_id) or {}
+    eski = takip.get("gonderilen_uyku")
+    if not sonuc or eski is None or takip.get("tarih") != simdi.date() or simdi.hour >= 16:
+        return
+    if abs(sonuc["uyku"] - eski) < 0.75:
+        return
+    takip["gonderilen_uyku"] = sonuc["uyku"]
+    await guvenli_send_message(
+        context.bot, kullanici_id,
+        f"🔄 Uyku verin güncellendi: {eski:.1f} → {sonuc['uyku']:.1f} saat. Yeni puanın:\n\n"
+        + toparlanma_metni(sonuc),
+    )
+
+
+async def hrv_ekle(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/hrv 48: Huawei HRV'yi dışarı vermediği için bugünkü değeri elle kaydeder."""
+    kullanici_id = update.effective_user.id
+    try:
+        deger = float(context.args[0].replace(",", "."))
+        if not 5 <= deger <= 250:
+            raise ValueError
+    except (IndexError, ValueError):
+        await update.message.reply_text("Kullanım: /hrv 48 (Huawei Health'te gördüğün gecelik HRV, ms)")
+        return
+    if not DATABASE_URL:
+        await update.message.reply_text("Veritabanı bağlantısı yok, kaydedemedim.")
+        return
+    try:
+        elle_hrv_getir(kullanici_id)  # tablo yoksa oluşturur
+        baglanti = psycopg2.connect(DATABASE_URL)
+        baglanti.autocommit = True
+        imlec = baglanti.cursor()
+        imlec.execute("INSERT INTO hrv_kayitlari (kullanici_id, tarih, hrv) VALUES (%s, %s, %s) "
+                      "ON CONFLICT (kullanici_id, tarih) DO UPDATE SET hrv = EXCLUDED.hrv",
+                      (kullanici_id, _turkiye_simdi().date(), deger))
+        imlec.close()
+        baglanti.close()
+        _toparlanma_onbellek.pop(kullanici_id, None)
+        adet = len(elle_hrv_getir(kullanici_id))
+        ek = ("Artık toparlanma puanına katılıyor." if adet >= 8 else
+              f"Normalini öğrenmem için {8 - adet} gün daha girmen lazım, sonra puana katacağım.")
+        await update.message.reply_text(f"✅ HRV {deger:.0f} kaydedildi. {ek}")
+    except Exception as e:
+        await update.message.reply_text(f"HRV kaydedilemedi: {e}")
+
+
 def tam_profili_olustur(kullanici_id):
     """profili_oku'nun TEK BAŞINA yetersiz kaldığı yerler için — temel
     profile ek olarak vücut ölçümü, beslenme ve ANTRENMAN GÜNLÜĞÜ
@@ -910,6 +1229,9 @@ def tam_profili_olustur(kullanici_id):
     kisisel_besinler = kisisel_besinleri_getir(kullanici_id)
     if kisisel_besinler:
         profil = (profil + "\n\n" + kisisel_besinler).strip() if profil else kisisel_besinler
+    toparlanma_ozeti = toparlanma_profil_metni(kullanici_id)
+    if toparlanma_ozeti:
+        profil = (profil + "\n\n" + toparlanma_ozeti).strip() if profil else toparlanma_ozeti
     return profil
 
 
@@ -1512,7 +1834,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"/sesli_cevap_kapat — kapat\n\n"
         f"😴 Uyku/Toparlanma (Huawei Band):\n"
         f"/intervals_baglan <api_key> — Intervals.icu hesabını bağla\n"
-        f"/uyku_durumu — bugünkü uyku/HRV verini yorumlat\n"
+        f"/toparlanma — bugünkü toparlanma puanın ve nedeni\n"
+        f"/uyandim — kalktım de, sabah mesajın hemen gelsin\n"
+        f"/uyku 7.5 — saat uykunu yanlış ölçtüyse düzelt\n"
+        f"/hrv 48 — Huawei Health'teki HRV değerini elle ekle\n"
+        f"/uyku_durumu — bugünkü uyku verini yorumlat\n"
         f"/antrenman_gecmisi [gün] — son antrenmanlarının günlüğü (varsayılan 14 gün)\n"
         f"/antrenman_ekle <açıklama> — garantili manuel kayıt (otomatik kaçırırsa)\n\n"
         f"🏃 Strava:\n"
@@ -2064,7 +2390,11 @@ async def uyku_durumu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         bulunan = await asyncio.to_thread(koleksiyon.query, query_texts=[soru], n_results=KAC_PARCA_GETIRILSIN)
         baglam, _ = baglami_hazirla(bulunan) if bulunan['documents'][0] else ("", [])
         gecmis = gecmisi_oku(kullanici_id)
-        profil = profili_oku(kullanici_id)
+        try:
+            await asyncio.to_thread(toparlanma_getir, kullanici_id, api_key, True)
+        except Exception as e:
+            print(f"Toparlanma puanı hatası: {e}")
+        profil = tam_profili_olustur(kullanici_id)
         cevap = await asyncio.to_thread(
             cevap_uret, client_gemini, soru, baglam, gecmis, yumusak=yumusak, profil=profil
         )
@@ -2568,13 +2898,82 @@ def beslenme_gunluk_ozet_metni(kullanici_id):
 
 
 
+async def sabah_mesaji_gonder(context, kullanici_id, intervals_key, uyku_verisi):
+    """Sabah mesajını üretip gönderir ve bugünü 'gönderildi' işaretler."""
+    client_gemini, koleksiyon = istemcileri_al()
+    bugun = _turkiye_simdi().date()
+    elle = elle_uyku_getir(kullanici_id).get(bugun.isoformat())
+    if elle:
+        uyku_verisi = {**(uyku_verisi or {}), "sleepSecs": elle * 3600, "sleepScore": None}
+    uyku_metni = intervals_ozet_metni(uyku_verisi)
+    uyku_ozeti = f"\n\n{uyku_metni}" if uyku_metni else ""
+
+    toparlanma_basligi = ""
+    if intervals_key:
+        try:
+            puan = await asyncio.to_thread(toparlanma_getir, kullanici_id, intervals_key, True)
+            if puan:
+                toparlanma_basligi = toparlanma_metni(puan) + "\n\n"
+        except Exception as e:
+            print(f"Sabah toparlanma puanı hatası: {e}")
+
+    yumusak = yumusak_ton_mu(kullanici_id)
+    profil = tam_profili_olustur(kullanici_id)
+    gecmis = gecmisi_oku(kullanici_id, limit=15)
+
+    strava_ozeti = ""
+    baglanti_bilgisi = strava_baglantisini_getir(kullanici_id)
+    if baglanti_bilgisi:
+        try:
+            access_token = await asyncio.to_thread(
+                strava_erisim_tokeni_al, baglanti_bilgisi["refresh_token"]
+            )
+            son_aktiviteler = await asyncio.to_thread(
+                strava_son_aktiviteleri_getir, access_token, kac_tane=1
+            )
+            if son_aktiviteler:
+                strava_ozeti = f"\n\nEn son aktivitem:\n{strava_aktiviteyi_metne_cevir(son_aktiviteler[0])}"
+        except Exception:
+            pass
+
+    soru = (f"Günaydın koç! Bugün için bana kısa bir motivasyon ve gün planı "
+            f"önerir misin?{strava_ozeti}{uyku_ozeti}")
+    if toparlanma_basligi:
+        soru += (
+            "\n\nToparlanma puanımın dökümü mesajın başında zaten yazıyor, rakamları tekrar sayma. "
+            "Puanı en çok neyin düşürdüğünü, bugünkü idmanı buna göre SOMUT olarak nasıl "
+            "ayarlayacağımı (hangi idman, set/süre/şiddet) ve bugün toparlanmam için "
+            "yapacağım tek şeyi söyle."
+        )
+    bulunan = await asyncio.to_thread(koleksiyon.query, query_texts=[soru], n_results=KAC_PARCA_GETIRILSIN)
+    baglam, _ = baglami_hazirla(bulunan) if bulunan['documents'][0] else ("", [])
+    cevap = await asyncio.to_thread(
+        cevap_uret, client_gemini, soru, baglam, gecmis, yumusak=yumusak, profil=profil
+    )
+
+    mesaji_kaydet(kullanici_id, "user", soru)
+    mesaji_kaydet(kullanici_id, "model", cevap)
+    await guvenli_send_message(context.bot, kullanici_id, f"☀️ Günaydın!\n\n{toparlanma_basligi}{cevap}")
+
+    baglanti2 = psycopg2.connect(DATABASE_URL)
+    baglanti2.autocommit = True
+    imlec2 = baglanti2.cursor()
+    imlec2.execute(
+        "UPDATE tg_ayarlar SET son_sabah_mesaji_tarihi = %s WHERE kullanici_id = %s",
+        (_turkiye_simdi().date(), kullanici_id),
+    )
+    imlec2.close()
+    baglanti2.close()
+    takip = _sabah_takip.setdefault(kullanici_id, {})
+    takip["tarih"] = bugun
+    takip["gonderilen_uyku"] = ((uyku_verisi or {}).get("sleepSecs") or 0) / 3600 or None
+
+
 async def sabah_mesaji_isi(context: ContextTypes.DEFAULT_TYPE):
     """Sabit saatte DEĞİL — ama SADECE 06:00-12:00 (Türkiye saati)
-    PENCERESİ İÇİNDE çalışır. Bu pencerede, o günün uyku verisi
-    Intervals.icu'ya düşmüş mü diye bakar. Düştüyse mesajı GÖNDERİR ve
-    o günü 'gönderildi' işaretler. Veri hâlâ yoksa ve saat 11:00'i
-    geçtiyse (ama hâlâ 12:00'den önceyse), veri olmasa bile genel bir
-    mesaj gönderir. PENCERENİN DIŞINDA (12:00-06:00 arası) HİÇBİR ZAMAN
+    PENCERESİ İÇİNDE çalışır. Uyku verisi gelir gelmez DEĞİL, kullanıcı
+    gerçekten kalkmış görünüyorsa gönderir (bkz. uyandi_mi). Saat 11:00'i
+    geçtiyse işaret beklemeden gönderir. PENCERENİN DIŞINDA (12:00-06:00 arası) HİÇBİR ZAMAN
     göndermez — bu, deploy/yeniden başlatmaların yanlışlıkla gece
     'Günaydın' mesajı göndermesini önlemek için kritik bir sınır."""
     if not DATABASE_URL:
@@ -2603,70 +3002,44 @@ async def sabah_mesaji_isi(context: ContextTypes.DEFAULT_TYPE):
 
     son_tarih_gecerli = su_an.hour >= 11  # 11:00-12:00 arası: veri beklemeden gönder
 
-    client_gemini, koleksiyon = istemcileri_al()
-
     for kullanici_id in kullanicilar:
         try:
-            uyku_ozeti = ""
+            uyku_verisi = None
             intervals_key = intervals_api_key_getir(kullanici_id)
-            veri_hazir = False
             if intervals_key:
                 try:
                     uyku_verisi = await asyncio.to_thread(intervals_uyku_verisi_getir, intervals_key)
-                    uyku_metni = intervals_ozet_metni(uyku_verisi)
-                    if uyku_metni:
-                        uyku_ozeti = f"\n\n{uyku_metni}"
-                        veri_hazir = True
                 except Exception:
                     pass
 
-            # Uyku verisi yoksa VE henüz 11:00 olmadıysa, bu turu atla —
-            # kullanıcı muhtemelen hâlâ uyuyor, 30 dk sonra tekrar bakılır.
-            if not veri_hazir and not son_tarih_gecerli and intervals_key:
+            # Kalktığına dair işaret yoksa ve henüz 11:00 olmadıysa bekle,
+            # 15 dk sonra tekrar bakılır. /uyandim bunu beklemeden gönderir.
+            if intervals_key and not uyandi_mi(kullanici_id, uyku_verisi, su_an.date()) and not son_tarih_gecerli:
                 continue
-
-            yumusak = yumusak_ton_mu(kullanici_id)
-            profil = profili_oku(kullanici_id)
-            gecmis = gecmisi_oku(kullanici_id, limit=15)
-
-            strava_ozeti = ""
-            baglanti_bilgisi = strava_baglantisini_getir(kullanici_id)
-            if baglanti_bilgisi:
-                try:
-                    access_token = await asyncio.to_thread(
-                        strava_erisim_tokeni_al, baglanti_bilgisi["refresh_token"]
-                    )
-                    son_aktiviteler = await asyncio.to_thread(
-                        strava_son_aktiviteleri_getir, access_token, kac_tane=1
-                    )
-                    if son_aktiviteler:
-                        strava_ozeti = f"\n\nEn son aktivitem:\n{strava_aktiviteyi_metne_cevir(son_aktiviteler[0])}"
-                except Exception:
-                    pass
-
-            soru = (f"Günaydın koç! Bugün için bana kısa bir motivasyon ve gün planı "
-                    f"önerir misin?{strava_ozeti}{uyku_ozeti}")
-            bulunan = await asyncio.to_thread(koleksiyon.query, query_texts=[soru], n_results=KAC_PARCA_GETIRILSIN)
-            baglam, _ = baglami_hazirla(bulunan) if bulunan['documents'][0] else ("", [])
-            cevap = await asyncio.to_thread(
-                cevap_uret, client_gemini, soru, baglam, gecmis, yumusak=yumusak, profil=profil
-            )
-
-            mesaji_kaydet(kullanici_id, "user", soru)
-            mesaji_kaydet(kullanici_id, "model", cevap)
-            await guvenli_send_message(context.bot, kullanici_id, f"☀️ Günaydın!\n\n{cevap}")
-
-            baglanti2 = psycopg2.connect(DATABASE_URL)
-            baglanti2.autocommit = True
-            imlec2 = baglanti2.cursor()
-            imlec2.execute(
-                "UPDATE tg_ayarlar SET son_sabah_mesaji_tarihi = %s WHERE kullanici_id = %s",
-                (_turkiye_simdi().date(), kullanici_id),
-            )
-            imlec2.close()
-            baglanti2.close()
+            await sabah_mesaji_gonder(context, kullanici_id, intervals_key, uyku_verisi)
         except Exception as e:
             print(f"Sabah mesajı hatası (kullanıcı {kullanici_id}): {e}")
+
+
+async def uyandim(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/uyandim: 'kalktım' demenin kesin yolu, sabah mesajını hemen gönderir."""
+    kullanici_id = update.effective_user.id
+    try:
+        intervals_key = intervals_api_key_getir(kullanici_id)
+        uyku_verisi = None
+        if intervals_key:
+            uyku_verisi = await asyncio.to_thread(intervals_uyku_verisi_getir, intervals_key)
+            if not (uyku_verisi or {}).get("sleepSecs") and _turkiye_simdi().date().isoformat() not in elle_uyku_getir(kullanici_id):
+                await update.message.reply_text(
+                    "Bu gecenin uykusu henüz gelmemiş. Huawei Health'i açıp saati senkronla, "
+                    "1-2 dakika sonra tekrar /uyandim yaz. Ya da süreyi kendin gir: /uyku 7.5"
+                )
+                return
+        await update.message.reply_text("Günaydın, puanına bakıyorum...")
+        await sabah_mesaji_gonder(context, kullanici_id, intervals_key, uyku_verisi)
+    except Exception as e:
+        print(f"/uyandim hatası: {e}")
+        await update.message.reply_text("Sabah mesajını hazırlarken sorun oldu, birazdan tekrar dener misin?")
 
 
 async def web_sohbetlerini_getir(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3366,6 +3739,11 @@ async def intervals_kontrol_isi(context: ContextTypes.DEFAULT_TYPE):
     client_gemini, koleksiyon = istemcileri_al()
 
     for kullanici_id, api_key in tum_baglantilar:
+        try:
+            guncel = await asyncio.to_thread(toparlanma_getir, kullanici_id, api_key)
+            await uyku_guncellendi_mi(context, kullanici_id, guncel)
+        except Exception as e:
+            print(f"Toparlanma puanı güncellenemedi (kullanıcı {kullanici_id}): {e}")
         try:
             aktiviteler = await asyncio.to_thread(intervals_aktiviteleri_getir, api_key, 3)
             print(f"Intervals.icu kontrol: {len(aktiviteler)} aktivite çekildi (kullanıcı {kullanici_id})")
@@ -4208,6 +4586,10 @@ def main():
     app.add_handler(CommandHandler("yemek_ekle", yemek_ekle))
     app.add_handler(CommandHandler("intervals_baglan", intervals_baglan))
     app.add_handler(CommandHandler("uyku_durumu", uyku_durumu))
+    app.add_handler(CommandHandler("toparlanma", toparlanma))
+    app.add_handler(CommandHandler("hrv", hrv_ekle))
+    app.add_handler(CommandHandler("uyandim", uyandim))
+    app.add_handler(CommandHandler("uyku", uyku_duzelt))
     app.add_handler(CommandHandler("antrenman_gecmisi", antrenman_gecmisi))
     app.add_handler(CommandHandler("antrenman_ekle", antrenman_ekle))
     app.add_handler(CommandHandler("beslenme_ozet", beslenme_ozet))
@@ -4238,7 +4620,7 @@ def main():
         try:
             from zoneinfo import ZoneInfo
             from datetime import time as _time
-            app.job_queue.run_repeating(sabah_mesaji_isi, interval=1800, first=60)
+            app.job_queue.run_repeating(sabah_mesaji_isi, interval=900, first=60)
             # Her gün 09:00'da, son ölçümünden 30+ gün geçmiş kullanıcılara
             # aylık ölçüm hatırlatması gönderir.
             app.job_queue.run_daily(
